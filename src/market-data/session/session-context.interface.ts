@@ -158,6 +158,16 @@ export interface SessionSnapshotContext {
   premarketCandleCount: number;
   /** Length of the opening-range window, in minutes after the 09:30 open. */
   openingRangeMinutes: number;
+  /**
+   * Current-session candles that came from the live feed rather than the REST
+   * provider. Absent when the snapshot was not built by the market data service.
+   */
+  liveFeedCandleCount?: number;
+  /**
+   * Whether live-feed volume was rescaled to the provider's consolidated
+   * volume; null when no live candle is in use.
+   */
+  liveFeedVolumeCalibrated?: boolean | null;
 }
 
 /**

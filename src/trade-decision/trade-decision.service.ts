@@ -1,4 +1,5 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { MarketDataService } from '../market-data/market-data.service.js';
 import type { NewsIntelligenceResult } from '../news-intelligence/interfaces/news-intelligence-result.interface.js';
 import { NewsIntelligenceService } from '../news-intelligence/news-intelligence.service.js';
@@ -11,6 +12,10 @@ import { SignalService } from '../signal/signal.service.js';
 import type { VolatilityIntelligenceResult } from '../volatility-intelligence/interfaces/volatility-intelligence-result.interface.js';
 import { VolatilityIntelligenceService } from '../volatility-intelligence/volatility-intelligence.service.js';
 import type { TradeDecisionResult } from './interfaces/trade-decision-result.interface.js';
+import {
+  TRADE_DECISION_CONFIG_KEY,
+  type TradeDecisionConfig,
+} from './trade-decision.config.js';
 import { decide } from './trade-decision.engine.js';
 
 export interface TradeDecisionOptions {
@@ -28,6 +33,7 @@ export interface TradeDecisionOptions {
 @Injectable()
 export class TradeDecisionService {
   private readonly logger = new Logger(TradeDecisionService.name);
+  private readonly config: TradeDecisionConfig;
 
   constructor(
     private readonly marketDataService: MarketDataService,
@@ -36,7 +42,12 @@ export class TradeDecisionService {
     private readonly optionSelectionService: OptionSelectionService,
     private readonly newsIntelligenceService: NewsIntelligenceService,
     private readonly volatilityIntelligenceService: VolatilityIntelligenceService,
-  ) {}
+    configService: ConfigService,
+  ) {
+    this.config = configService.getOrThrow<TradeDecisionConfig>(
+      TRADE_DECISION_CONFIG_KEY,
+    );
+  }
 
   /**
    * One underlying fetch feeds the regime, the signal, the structure evidence
@@ -77,6 +88,8 @@ export class TradeDecisionService {
       optionProviderFailed: optionSelection.providerFailed,
       news,
       volatility,
+      lateEntryRunUpAverageBars: this.config.lateEntryRunUpAverageBars,
+      optionChainRequired: this.config.optionChainRequired,
     });
   }
 

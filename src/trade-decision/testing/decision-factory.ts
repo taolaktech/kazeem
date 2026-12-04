@@ -471,6 +471,7 @@ export interface DecisionInputOverrides {
   signal?: SignalResult;
   optionSelection?: OptionSelectionResult;
   optionProviderFailed?: boolean;
+  optionChainRequired?: boolean;
   news?: NewsIntelligenceResult | null;
   volatility?: VolatilityIntelligenceResult | null;
 }
@@ -504,6 +505,7 @@ export function buildDecisionInput(
     signal: overrides.signal ?? buildSignal(),
     optionSelection: overrides.optionSelection ?? buildSelection(),
     optionProviderFailed: overrides.optionProviderFailed ?? false,
+    optionChainRequired: overrides.optionChainRequired,
     news: overrides.news === undefined ? buildNews() : overrides.news,
     volatility:
       overrides.volatility === undefined
@@ -557,4 +559,24 @@ export function buildBearishInput(
     }),
     ...overrides,
   });
+}
+
+/**
+ * 20 choppy candles (average bar = 1) followed by 10 candles climbing +0.6
+ * each, the newest closing at NOW: a move that has already run ~6 average
+ * bars in the CALL direction.
+ */
+export function buildLateRunUpCandles(): MarketCandle[] {
+  const closes = [
+    ...Array.from({ length: 20 }, (_, i) => 650 + (i % 2)),
+    ...Array.from({ length: 10 }, (_, i) => 651 + (i + 1) * 0.6),
+  ];
+  return closes.map((close, i) => ({
+    timestamp: new Date(NOW.getTime() - (closes.length - i) * 3 * 60_000),
+    open: close,
+    high: close + 0.2,
+    low: close - 0.2,
+    close,
+    volume: 250_000,
+  }));
 }

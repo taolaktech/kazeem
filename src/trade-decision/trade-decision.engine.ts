@@ -14,7 +14,7 @@ import {
   CONFLICT_PENALTIES,
   DECISION_GUARDS,
   GRADE_THRESHOLDS,
-  STALE_MARKET_DATA_MINUTES,
+  STALE_MARKET_DATA,
 } from './constants/trade-decision-weights.js';
 import {
   ConflictSeverity,
@@ -38,6 +38,7 @@ import { scoreNews } from './scoring/news.score.js';
 import { scoreOptionQuality } from './scoring/option-quality.score.js';
 import { scoreRegimeAndStructure } from './scoring/regime-structure.score.js';
 import { scoreVolatility } from './scoring/volatility.score.js';
+import { assessEntryTiming } from './scoring/entry-timing.js';
 import { clamp01, round2 } from './scoring/scoring.util.js';
 
 export interface TradeDecisionInput {
@@ -52,6 +53,17 @@ export interface TradeDecisionInput {
   optionProviderFailed: boolean;
   news: NewsIntelligenceResult | null;
   volatility: VolatilityIntelligenceResult | null;
+  /**
+   * False lets a direction call through when the option chain provider is
+   * unavailable (the contract is then chosen by hand). Defaults to true: no
+   * chain, no TRADE. A chain that answers "nothing qualifies" always blocks.
+   */
+  optionChainRequired?: boolean;
+  /**
+   * Late-entry threshold in average bars (0 disables the guard). An input, not
+   * an environment read, so the same inputs always give the same decision.
+   */
+  lateEntryRunUpAverageBars?: number;
 }
 
 /** A blocker that prevents TRADE, and what the decision becomes instead. */
@@ -81,6 +93,13 @@ export function decide(input: TradeDecisionInput): TradeDecisionResult {
       ? clamp(round2((rawEarnedScore / availableWeight) * 100))
       : 0;
 
+  const entryTiming = assessEntryTiming({
+    indicatorCandles: input.snapshot.indicatorCandles,
+    currentSessionCandles: input.snapshot.currentSessionCandles,
+    timeframeMinutes: input.snapshot.context.timeframeMinutes,
+    direction,
+    lateRunUpAverageBars: input.lateEntryRunUpAverageBars,
+  });
   const conflicts = withAccuratePenaltyFlags(
     dedupeConflicts(
       Object.values(componentScores).flatMap(
@@ -97,7 +116,17 @@ export function decide(input: TradeDecisionInput): TradeDecisionResult {
   const setupGrade = gradeFor(normalizedDecisionScore);
 
   const hardBlockers = collectHardBlockers(input, direction, componentScores);
-  const decision = decideOutcome(hardBlockers, setupGrade, conflicts);
+  const outcome = decideOutcome(hardBlockers, setupGrade, conflicts);
+  // A late entry only ever holds a TRADE at WAIT; it never changes the score,
+  // the grade, or a decision that was already WAIT or NO_TRADE.
+  const heldForLateEntry = outcome === TradeDecision.TRADE && entryTiming.late;
+  if (heldForLateEntry) {
+    hardBlockers.push({
+      description: `Late entry: ${entryTiming.description}; waiting for the move to reset`,
+      decision: TradeDecision.WAIT,
+    });
+  }
+  const decision = heldForLateEntry ? TradeDecision.WAIT : outcome;
   const confidence = computeConfidence(
     input,
     componentScores,
@@ -128,7 +157,12 @@ export function decide(input: TradeDecisionInput): TradeDecisionResult {
         (component) => component.missingIntelligence,
       ),
     ),
-    riskFlags: collectRiskFlags(input, componentScores),
+    riskFlags: [
+      ...collectRiskFlags(input, componentScores),
+      ...(entryTiming.late && !heldForLateEntry
+        ? [`Extended move: ${entryTiming.description}`]
+        : []),
+    ],
     reasoning: buildReasoning(
       input,
       direction,
@@ -182,6 +216,7 @@ function scoreAll(
     [DecisionCategory.OPTION_QUALITY]: scoreOptionQuality(
       input.optionSelection,
       input.optionProviderFailed,
+      input.optionChainRequired ?? true,
     ),
     [DecisionCategory.NEWS]: scoreNews(input.news, direction),
     [DecisionCategory.VOLATILITY]: scoreVolatility(input.volatility, direction),
@@ -261,7 +296,11 @@ function collectHardBlockers(
       decision: TradeDecision.NO_TRADE,
     });
   }
-  if (input.optionProviderFailed) {
+  const chainWaived =
+    input.optionProviderFailed && input.optionChainRequired === false;
+  if (chainWaived) {
+    // Reported as a risk flag by the option-quality score instead.
+  } else if (input.optionProviderFailed) {
     blockers.push({
       description: 'Option chain provider is unavailable',
       decision: TradeDecision.WAIT,
@@ -274,9 +313,13 @@ function collectHardBlockers(
       decision: TradeDecision.NO_TRADE,
     });
   }
-  if (isCoreMarketDataStale(input)) {
+  const staleMinutes = coreMarketDataStaleMinutes(input);
+  if (staleMinutes !== null) {
     blockers.push({
-      description: 'Core market data is stale',
+      description:
+        staleMinutes === Number.POSITIVE_INFINITY
+          ? 'Core market data is stale: no completed candle this session'
+          : `Core market data is stale: the latest candle closed ${staleMinutes} minutes ago (the data feed may be delayed)`,
       decision: TradeDecision.WAIT,
     });
   }
@@ -286,7 +329,10 @@ function collectHardBlockers(
       decision: TradeDecision.WAIT,
     });
   }
-  if (componentScores[DecisionCategory.OPTION_QUALITY].earned === null) {
+  if (
+    !chainWaived &&
+    componentScores[DecisionCategory.OPTION_QUALITY].earned === null
+  ) {
     blockers.push({
       description: 'Option quality could not be evaluated',
       decision: TradeDecision.WAIT,
@@ -295,18 +341,34 @@ function collectHardBlockers(
   return blockers;
 }
 
-function isCoreMarketDataStale(input: TradeDecisionInput): boolean {
+/**
+ * Minutes since the newest completed candle closed when that is too old to
+ * act on during regular hours, otherwise null. Infinity: no candle at all.
+ */
+function coreMarketDataStaleMinutes(input: TradeDecisionInput): number | null {
   if (input.snapshot.context.marketSession !== MarketSession.REGULAR) {
-    return false;
+    return null;
   }
-  const candles = input.snapshot.currentSessionCandles;
-  const latest = candles.at(-1);
-  if (latest === undefined) {
-    return true;
+  const closedAt = latestCandleCloseTime(input.snapshot);
+  if (closedAt === null) {
+    return Number.POSITIVE_INFINITY;
   }
-  const ageMinutes =
-    (input.now.getTime() - latest.timestamp.getTime()) / 60_000;
-  return ageMinutes > STALE_MARKET_DATA_MINUTES;
+  const timeframe = input.snapshot.context.timeframeMinutes;
+  const ageMinutes = (input.now.getTime() - closedAt.getTime()) / 60_000;
+  const limit =
+    STALE_MARKET_DATA.maxCandlesBehind * timeframe +
+    STALE_MARKET_DATA.graceMinutes;
+  return ageMinutes > limit ? Math.round(ageMinutes) : null;
+}
+
+/** When the newest completed current-session candle closed, if there is one. */
+function latestCandleCloseTime(snapshot: MarketSessionSnapshot): Date | null {
+  const latest = snapshot.currentSessionCandles.at(-1);
+  return latest === undefined
+    ? null
+    : new Date(
+        latest.timestamp.getTime() + snapshot.context.timeframeMinutes * 60_000,
+      );
 }
 
 /** Hard blockers and conflict severity override the grade, never the reverse. */
@@ -467,7 +529,9 @@ function collectRiskFlags(
   const flags = Object.values(componentScores).flatMap(
     (component) => component.riskFlags,
   );
-  if (!input.optionSelection.executionReady) {
+  const chainWaived =
+    input.optionProviderFailed && input.optionChainRequired === false;
+  if (!input.optionSelection.executionReady && !chainWaived) {
     flags.push('Selected contract is not execution ready');
   }
   if (input.snapshot.context.sessionMaturity === 'SETTLING') {
@@ -531,7 +595,16 @@ function buildMarketContext(
 ): TradeDecisionResult['marketContext'] {
   const { snapshot, regime, signal } = input;
   const features = snapshot.currentSessionFeatures;
+  const dataAsOf = latestCandleCloseTime(snapshot);
   return {
+    sessionDate: snapshot.context.sessionDate,
+    liveFeedCandleCount: snapshot.context.liveFeedCandleCount ?? 0,
+    liveFeedVolumeCalibrated: snapshot.context.liveFeedVolumeCalibrated ?? null,
+    marketDataAsOf: dataAsOf,
+    marketDataAgeMinutes:
+      dataAsOf === null
+        ? null
+        : round2((input.now.getTime() - dataAsOf.getTime()) / 60_000),
     regime: regime.primaryRegime,
     regimeConfidence: regime.confidence,
     trendDirection: regime.secondaryCharacteristics.trendDirection,

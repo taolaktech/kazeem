@@ -3,6 +3,10 @@ import { DEFAULT_BREAKOUT_TOLERANCE_PERCENT } from './session/opening-range.js';
 
 export const MASSIVE_CONFIG_KEY = 'massive';
 export const MARKET_SESSION_CONFIG_KEY = 'marketSession';
+export const LIVE_FEED_CONFIG_KEY = 'liveFeed';
+
+/** Shortest webhook secret accepted; shorter ones are guessable. */
+export const MIN_WEBHOOK_SECRET_LENGTH = 16;
 
 export interface MassiveConfig {
   apiKey: string;
@@ -28,6 +32,20 @@ export interface MarketSessionConfig {
   openingRangeMinutes: number;
   /** Percent of price a close must clear an opening-range boundary by. */
   openingRangeBreakoutTolerancePercent: number;
+}
+
+export interface LiveFeedConfig {
+  /**
+   * Shared secret the TradingView alert must send. Empty disables the webhook.
+   */
+  webhookSecret: string;
+  /** Where live candles are kept across restarts; null keeps them in memory. */
+  storeFile: string | null;
+  /**
+   * How long provider history is reused while the live feed is delivering the
+   * recent candles, which keeps a rate-limited plan from failing the page.
+   */
+  providerCacheSeconds: number;
 }
 
 function readNumber(value: string | undefined, fallback: number): number {
@@ -86,6 +104,29 @@ export const marketSessionConfig = registerAs(
       openingRangeBreakoutTolerancePercent: readNumber(
         process.env.OPENING_RANGE_BREAKOUT_TOLERANCE_PERCENT,
         DEFAULT_BREAKOUT_TOLERANCE_PERCENT,
+      ),
+    };
+  },
+);
+
+export const liveFeedConfig = registerAs(
+  LIVE_FEED_CONFIG_KEY,
+  (): LiveFeedConfig => {
+    const webhookSecret = process.env.TRADINGVIEW_WEBHOOK_SECRET?.trim() ?? '';
+    if (
+      webhookSecret !== '' &&
+      webhookSecret.length < MIN_WEBHOOK_SECRET_LENGTH
+    ) {
+      throw new Error(
+        `TRADINGVIEW_WEBHOOK_SECRET must be at least ${MIN_WEBHOOK_SECRET_LENGTH} characters.`,
+      );
+    }
+    return {
+      webhookSecret,
+      storeFile: process.env.LIVE_CANDLES_FILE?.trim() || null,
+      providerCacheSeconds: readNumber(
+        process.env.PROVIDER_HISTORY_CACHE_SECONDS,
+        600,
       ),
     };
   },

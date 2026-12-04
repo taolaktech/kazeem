@@ -159,10 +159,33 @@ export const DECISION_GUARDS = {
 } as const;
 
 /**
- * Age, in minutes, beyond which the newest completed candle makes the core
- * market data too stale to act on during regular trading hours.
+ * Entry timing (see scoring/entry-timing.ts). The run-up is the move in the
+ * trade direction over the lookback, in average close-to-close bars.
  */
-export const STALE_MARKET_DATA_MINUTES = 15;
+export const ENTRY_TIMING = {
+  /** 10 candles = 30 minutes on the 3-minute timeframe. */
+  lookbackCandles: 10,
+  /**
+   * Default run-up at or beyond which the entry is late and a TRADE is held
+   * at WAIT. `ENTRY_LATE_RUN_UP_BARS` overrides it through
+   * TradeDecisionConfig; 0 turns the guard off.
+   */
+  lateRunUpAverageBars: 3,
+  /** Candles needed before the average bar size is trusted. */
+  minCandlesForAverage: 10,
+} as const;
+
+/**
+ * During regular hours the newest completed candle must have closed within
+ * this many candles (plus a minute of provider latency) of now. On the
+ * 3-minute timeframe that is 7 minutes: anything older means a delayed data
+ * feed (for example a 15-minute-delayed plan) or a stalled provider, and a
+ * 3-minute thesis built on it would already be several bars behind.
+ */
+export const STALE_MARKET_DATA = {
+  maxCandlesBehind: 2,
+  graceMinutes: 1,
+} as const;
 
 export const CONFIDENCE_WEIGHTS = {
   signal: 0.25,

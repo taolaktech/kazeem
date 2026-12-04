@@ -81,6 +81,14 @@ export interface AnalysisWindow {
 }
 
 export interface MarketContext {
+  /** New York trading date of the session shown. Absent on older API builds. */
+  sessionDate?: string
+  /** Close time of the newest candle behind the decision, and its age. */
+  marketDataAsOf?: string | null
+  marketDataAgeMinutes?: number | null
+  /** Current-session candles that arrived through the live feed (TradingView). */
+  liveFeedCandleCount?: number
+  liveFeedVolumeCalibrated?: boolean | null
   regime: string
   regimeConfidence: number
   trendDirection: string

@@ -103,7 +103,7 @@ export function SymbolSearch({
             checked={autoRefresh}
             onChange={(event) => onAutoRefreshChange(event.target.checked)}
           />
-          Auto refresh
+          Auto refresh after each bar
         </label>
       </div>
     </form>

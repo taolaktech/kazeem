@@ -1,0 +1,38 @@
+//@version=6
+// Kazeem live feed
+//
+// Sends every completed candle of this chart to the Kazeem API, so decisions
+// are made on the bar that just closed instead of waiting for the REST data
+// provider (which is end-of-day or 15 minutes late on the cheaper plans).
+//
+// Setup, once per symbol (QQQ, IWM, TQQQ ...):
+//   1. On the API server set TRADINGVIEW_WEBHOOK_SECRET (16+ characters) and
+//      restart it. TradingView also needs two-factor authentication turned on
+//      for your account before it will send webhooks.
+//   2. Open the symbol on a 3-minute chart (the engine's timeframe) and add
+//      this script. Paste the same secret into the script's settings.
+//   3. Create an alert: Condition = "Kazeem live feed", "Any alert() function
+//      call". In Notifications tick "Webhook URL" and enter
+//        https://<your-api-host>/market-data/live-candles/tradingview
+//      Leave the message box as it is; the script writes the message.
+//   4. Check https://<your-api-host>/market-data/live-candles/status after the
+//      next candle closes: the symbol should be listed.
+//
+// Each message repeats the last candles as well as the new one, so a missed
+// message or a short outage repairs itself on the next bar.
+indicator("Kazeem live feed", overlay = true)
+
+string secret = input.string("", "Webhook secret", tooltip = "Same value as TRADINGVIEW_WEBHOOK_SECRET on the API server.")
+int candlesPerMessage = input.int(50, "Candles per message", minval = 1, maxval = 60, tooltip = "TradingView limits a message to about 4,000 characters; 60 candles is the safe maximum.")
+
+// An indicator needs one visible-output call; this draws nothing.
+plot(na, "Kazeem live feed", display = display.none)
+
+if barstate.isconfirmed and timeframe.isminutes
+    int count = math.min(candlesPerMessage, bar_index + 1)
+    string bars = ""
+    for i = count - 1 to 0
+        string bar = "[" + str.tostring(time[i]) + "," + str.tostring(open[i], "#.####") + "," + str.tostring(high[i], "#.####") + "," + str.tostring(low[i], "#.####") + "," + str.tostring(close[i], "#.####") + "," + str.tostring(nz(volume[i]), "#") + "]"
+        bars += (bars == "" ? "" : ",") + bar
+    string message = '{"secret":"' + secret + '","symbol":"' + syminfo.ticker + '","timeframe":' + str.tostring(timeframe.multiplier) + ',"bars":[' + bars + ']}'
+    alert(message, alert.freq_once_per_bar_close)

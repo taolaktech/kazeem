@@ -27,7 +27,23 @@ const WEIGHT = CATEGORY_WEIGHTS[CATEGORY];
 export function scoreOptionQuality(
   selection: OptionSelectionResult,
   providerFailed: boolean,
+  chainRequired = true,
 ): ComponentScore {
+  if (providerFailed && !chainRequired) {
+    // The owner picks the contract in the broker: like missing news, the
+    // category leaves the denominator instead of scoring zero.
+    return {
+      earned: null,
+      available: 0,
+      reason: 'OPTION_PROVIDER_UNAVAILABLE',
+      confirmations: [],
+      conflicts: [],
+      riskFlags: [
+        'No option chain on this data plan: the contract (price, spread, liquidity) was not checked — choose and check it in your broker',
+      ],
+      missingIntelligence: ['Option chain provider unavailable'],
+    };
+  }
   if (providerFailed) {
     return {
       earned: 0,
