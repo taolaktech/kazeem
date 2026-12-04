@@ -94,4 +94,30 @@ describe('LiveCandlesController', () => {
     ).toThrow(NotFoundException);
     expect(controller.status()).toEqual({ enabled: false, series: [] });
   });
+
+  it('returns the stored candles for a symbol, oldest first', () => {
+    const { controller } = build(SECRET);
+    const bar = lastClosedBar();
+    const earlier = [bar[0] - 3 * 60_000, 99, 100.2, 98.8, 100, 900];
+    controller.ingest({
+      secret: SECRET,
+      symbol: 'QQQ',
+      timeframe: 3,
+      bars: [earlier, bar],
+    });
+
+    expect(controller.candles('qqq')).toEqual({
+      symbol: 'QQQ',
+      timeframeMinutes: 3,
+      candles: [earlier, bar],
+    });
+    expect(controller.candles('QQQ', String(bar[0])).candles).toEqual([bar]);
+    expect(controller.candles('QQQ', 'not-a-number').candles).toHaveLength(2);
+    expect(controller.candles('IWM').candles).toEqual([]);
+  });
+
+  it('does not serve candles when no secret is configured', () => {
+    const { controller } = build('');
+    expect(() => controller.candles('QQQ')).toThrow(NotFoundException);
+  });
 });

@@ -5,7 +5,9 @@ import {
   HttpCode,
   Logger,
   NotFoundException,
+  Param,
   Post,
+  Query,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -25,6 +27,13 @@ export interface LiveCandleIngestResult {
   /** New or changed candles; resent candles that match are not counted. */
   stored: number;
   ignored: number;
+}
+
+export interface LiveCandleSeries {
+  symbol: string;
+  timeframeMinutes: number;
+  /** [openTimeMs, open, high, low, close, volume], oldest first. */
+  candles: number[][];
 }
 
 export interface LiveFeedStatus {
@@ -99,6 +108,41 @@ export class LiveCandlesController {
   @Get('status')
   status(): LiveFeedStatus {
     return { enabled: this.secret !== '', series: this.store.status() };
+  }
+
+  /**
+   * The candles the live feed delivered for one symbol, in the webhook's own
+   * row format. `since` (epoch milliseconds) keeps only candles that opened at
+   * or after it. Declared after `status` so that route keeps its name.
+   */
+  @Get(':symbol')
+  candles(
+    @Param('symbol') symbol: string,
+    @Query('since') since?: string,
+  ): LiveCandleSeries {
+    if (this.secret === '') {
+      throw new NotFoundException();
+    }
+    const from = since === undefined ? Number.NaN : Number(since);
+    const candles = this.store
+      .get(symbol, this.timeframeMinutes)
+      .filter(
+        (candle) =>
+          !Number.isFinite(from) || candle.timestamp.getTime() >= from,
+      )
+      .map((candle) => [
+        candle.timestamp.getTime(),
+        candle.open,
+        candle.high,
+        candle.low,
+        candle.close,
+        candle.volume,
+      ]);
+    return {
+      symbol: symbol.trim().toUpperCase(),
+      timeframeMinutes: this.timeframeMinutes,
+      candles,
+    };
   }
 }
 
