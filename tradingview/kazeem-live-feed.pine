@@ -22,7 +22,8 @@
 // message or a short outage repairs itself on the next bar.
 indicator("Kazeem live feed", overlay = true)
 
-string secret = input.string("", "Webhook secret", tooltip = "Same value as TRADINGVIEW_WEBHOOK_SECRET on the API server.")
+// display.none keeps the secret out of the chart legend and the alert name.
+string secret = input.string("", "Webhook secret", tooltip = "Same value as TRADINGVIEW_WEBHOOK_SECRET on the API server.", display = display.none)
 int candlesPerMessage = input.int(50, "Candles per message", minval = 1, maxval = 60, tooltip = "TradingView limits a message to about 4,000 characters; 60 candles is the safe maximum.")
 
 // An indicator needs one visible-output call; this draws nothing.
