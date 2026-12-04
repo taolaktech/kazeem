@@ -22,11 +22,12 @@ import { TimestampCard } from '@/components/dashboard/TimestampCard'
 import { VolatilityCard } from '@/components/dashboard/VolatilityCard'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { API_BASE_URL, ApiError, getTradeDecision } from '@/lib/api'
+import { formatEasternTime } from '@/lib/formatters'
+import { dataFreshness, nextRefreshDelayMs } from '@/lib/refresh'
 import type { TradeDecisionResponse } from '@/types/trade-decision'
 
 const DEFAULT_SYMBOL = 'QQQ'
 const DEFAULT_MAX_BUDGET = 500
-const AUTO_REFRESH_INTERVAL_MS = 4 * 60 * 1000
 
 export function Dashboard() {
   const [symbol, setSymbol] = useState(DEFAULT_SYMBOL)
@@ -34,7 +35,7 @@ export function Dashboard() {
   const [data, setData] = useState<TradeDecisionResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
-  const [autoRefresh, setAutoRefresh] = useState(false)
+  const [autoRefresh, setAutoRefresh] = useState(true)
   const inFlight = useRef<AbortController | null>(null)
 
   const analyze = useCallback(async (nextSymbol: string, nextBudget: number) => {
@@ -64,15 +65,34 @@ export function Dashboard() {
     }
   }, [])
 
+  // Auto refresh starts after the first analysis and follows the market's
+  // bars (see nextRefreshDelayMs). Every response or error re-runs this effect
+  // and schedules the next request. A hidden tab makes no requests; it catches
+  // up as soon as it is shown again.
   useEffect(() => {
-    if (!autoRefresh) return
-    const timer = setInterval(() => {
-      if (!inFlight.current) void analyze(symbol, maxBudget)
-    }, AUTO_REFRESH_INTERVAL_MS)
-    return () => clearInterval(timer)
-  }, [autoRefresh, analyze, symbol, maxBudget])
+    if (!autoRefresh || loading) return
+    if (data === null && error === null) return
+
+    const delay = nextRefreshDelayMs(data)
+    const dueAt = Date.now() + delay
+    const refresh = () => {
+      if (!document.hidden) void analyze(symbol, maxBudget)
+    }
+    // Missed while hidden: catch up once the tab is visible again.
+    const onVisibilityChange = () => {
+      if (Date.now() >= dueAt) refresh()
+    }
+    const timer = setTimeout(refresh, delay)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [autoRefresh, loading, data, error, analyze, symbol, maxBudget])
 
   useEffect(() => () => inFlight.current?.abort(), [])
+
+  const freshness = data ? dataFreshness(data) : null
 
   return (
     <div className="min-h-screen bg-background">
@@ -110,12 +130,37 @@ export function Dashboard() {
 
         {loading && !data ? <DashboardSkeleton symbol={symbol} /> : null}
 
+        {data && freshness?.behind ? (
+          <Alert variant="destructive">
+            <AlertTitle className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4" />
+              {freshness.wrongDay || freshness.ageMinutes === null
+                ? 'No market data for today has reached the API'
+                : `Market data is ${freshness.ageMinutes} minutes behind the live market`}
+            </AlertTitle>
+            <AlertDescription>
+              {freshness.wrongDay
+                ? `This page is showing the ${data.marketContext.sessionDate} session, so nothing here reflects today's market. `
+                : freshness.ageMinutes === null
+                  ? 'No candle from today has arrived yet. '
+                  : `The newest candle the API received closed at ${formatEasternTime(data.marketContext.marketDataAsOf)}, so every decision lags the market by that much. `}
+              The API will not return TRADE on data this old. The usual cause is a delayed or
+              end-of-day market data plan rather than a real-time one.
+            </AlertDescription>
+          </Alert>
+        ) : null}
+
         {data ? (
           <div className={loading ? 'space-y-4 opacity-60 transition-opacity' : 'space-y-4'}>
             <DecisionHero data={data} />
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-              <TimestampCard timestamp={data.timestamp} />
+              <TimestampCard
+                timestamp={data.timestamp}
+                marketDataAsOf={data.marketContext.marketDataAsOf}
+                freshness={freshness ?? dataFreshness(data)}
+                liveFeed={(data.marketContext.liveFeedCandleCount ?? 0) > 0}
+              />
               <PremarketLevelCard
                 kind="HIGH"
                 level={data.marketContext.premarketHigh}
@@ -163,6 +208,9 @@ export function Dashboard() {
               underlyingSymbol={data.symbol}
               optionSelectionStatus={data.optionSelectionStatus}
               executionReady={data.executionReady}
+              chainUnavailable={data.missingIntelligence.includes(
+                'Option chain provider unavailable',
+              )}
             />
 
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">

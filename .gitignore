@@ -145,3 +145,6 @@ vite.config.ts.timestamp-*
 .vite/
 
 *.tsbuildinfo
+
+# Live candles kept across restarts (LIVE_CANDLES_FILE)
+/data/

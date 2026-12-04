@@ -27,6 +27,7 @@ import {
 import {
   NOW,
   bearishOpeningRange,
+  buildLateRunUpCandles,
   bearishSessionFeatures,
   buildBearishInput,
   buildCandidate,
@@ -607,7 +608,122 @@ describe('trade decision engine', () => {
         }),
       );
       expect(result.decision).toBe(TradeDecision.WAIT);
-      expect(result.hardBlockers).toContain('Core market data is stale');
+      expect(result.hardBlockers).toContain(
+        'Core market data is stale: the latest candle closed 42 minutes ago (the data feed may be delayed)',
+      );
+    });
+
+    it('holds an otherwise A+ CALL at WAIT when the move already ran (late entry)', () => {
+      const candles = buildLateRunUpCandles();
+      const input = buildDecisionInput();
+      input.snapshot = {
+        ...input.snapshot,
+        indicatorCandles: candles,
+        currentSessionCandles: candles,
+      };
+      const result = decide(input);
+      expect(result.decision).toBe(TradeDecision.WAIT);
+      expect(result.hardBlockers).toHaveLength(1);
+      expect(result.hardBlockers[0]).toMatch(
+        /^Late entry: price already moved [\d.]+ average bars in the CALL direction over the last 30 minutes; waiting for the move to reset$/,
+      );
+      // Timing is not evidence against the direction: score, grade and
+      // conflicts are exactly what they are with the guard off.
+      const unguarded = decide({ ...input, lateEntryRunUpAverageBars: 0 });
+      expect(result.normalizedDecisionScore).toBe(
+        unguarded.normalizedDecisionScore,
+      );
+      expect(result.setupGrade).toBe(unguarded.setupGrade);
+      expect(result.conflicts).toEqual(unguarded.conflicts);
+      expect(result.confidence).toBe(unguarded.confidence);
+    });
+
+    it('never turns a late WAIT or NO_TRADE into something worse', () => {
+      const candles = buildLateRunUpCandles();
+      const lateSnapshot = (snapshot: ReturnType<typeof buildSnapshot>) => ({
+        ...snapshot,
+        indicatorCandles: candles,
+        currentSessionCandles: candles,
+      });
+      // A bullish signal against a strongly bearish regime is not a TRADE
+      // with the guard off; being late on top must change nothing but a flag.
+      const weak = buildDecisionInput({
+        regime: buildRegime({
+          primaryRegime: MarketRegime.TRENDING_BEARISH,
+          confidence: 0.9,
+          secondaryCharacteristics: {
+            trendDirection: 'BEARISH',
+            trendStrength: 'STRONG',
+          },
+        }),
+      });
+      weak.snapshot = lateSnapshot(weak.snapshot);
+      const guarded = decide(weak);
+      const unguarded = decide({ ...weak, lateEntryRunUpAverageBars: 0 });
+      expect(unguarded.decision).not.toBe(TradeDecision.TRADE);
+      expect(guarded.decision).toBe(unguarded.decision);
+      expect(guarded.normalizedDecisionScore).toBe(
+        unguarded.normalizedDecisionScore,
+      );
+      expect(guarded.hardBlockers).toEqual(unguarded.hardBlockers);
+      expect(guarded.riskFlags.join(' ')).toMatch(
+        /Extended move: price already/,
+      );
+    });
+
+    it('leaves the same setup at TRADE when the late-entry guard is turned off', () => {
+      const candles = buildLateRunUpCandles();
+      const input = buildDecisionInput();
+      input.snapshot = {
+        ...input.snapshot,
+        indicatorCandles: candles,
+        currentSessionCandles: candles,
+      };
+      const result = decide({ ...input, lateEntryRunUpAverageBars: 0 });
+      expect(result.decision).toBe(TradeDecision.TRADE);
+      expect(result.hardBlockers).toEqual([]);
+      expect(result.riskFlags.join(' ')).not.toMatch(/Extended move/);
+    });
+
+    it('reports how old the market data behind the decision is', () => {
+      // Factory candle starts 3 minutes before NOW, so it closed exactly at NOW.
+      expect(BASELINE.marketContext.sessionDate).toBe('2026-09-02');
+      expect(BASELINE.marketContext.marketDataAsOf).toEqual(NOW);
+      expect(BASELINE.marketContext.marketDataAgeMinutes).toBe(0);
+
+      const delayed = decide(
+        buildDecisionInput({
+          snapshot: buildSnapshot({
+            latestCandleTime: new Date(NOW.getTime() - 18 * 60_000),
+          }),
+        }),
+      );
+      expect(delayed.marketContext.marketDataAgeMinutes).toBe(15);
+    });
+
+    it('treats a 15-minute-delayed feed as stale on the 3-minute timeframe', () => {
+      // A delayed plan's newest 3-minute candle started ~18 minutes ago.
+      const result = decide(
+        buildDecisionInput({
+          snapshot: buildSnapshot({
+            latestCandleTime: new Date(NOW.getTime() - 18 * 60_000),
+          }),
+        }),
+      );
+      expect(result.decision).toBe(TradeDecision.WAIT);
+      expect(result.hardBlockers.join(' ')).toMatch(/stale/);
+    });
+
+    it('accepts the previous candle while the newest one is still being published', () => {
+      // Newest completed candle closed 4 minutes ago: within two bars + grace.
+      const result = decide(
+        buildDecisionInput({
+          snapshot: buildSnapshot({
+            latestCandleTime: new Date(NOW.getTime() - 7 * 60_000),
+          }),
+        }),
+      );
+      expect(result.hardBlockers.join(' ')).not.toMatch(/stale/);
     });
 
     it('47. lets a hard blocker override an otherwise A+ setup', () => {
@@ -650,6 +766,71 @@ describe('trade decision engine', () => {
       expect(result.hardBlockers).toContain(
         'Option chain provider is unavailable',
       );
+    });
+
+    describe('when the option chain is not required', () => {
+      const chainDown = {
+        optionProviderFailed: true,
+        optionSelection: buildSelection({
+          status: OptionSelectionStatus.NO_SELECTION,
+          confidence: 0,
+        }),
+      };
+
+      it('lets a strong thesis through and says the contract was not checked', () => {
+        const result = decide(
+          buildDecisionInput({ ...chainDown, optionChainRequired: false }),
+        );
+        expect(result.decision).toBe(TradeDecision.TRADE);
+        expect(result.hardBlockers).toEqual([]);
+        expect(result.selectedContract).toBeNull();
+        expect(result.riskFlags.join(' ')).toMatch(
+          /contract .* was not checked/,
+        );
+        expect(result.riskFlags).not.toContain(
+          'Selected contract is not execution ready',
+        );
+        expect(result.missingIntelligence).toContain(
+          'Option chain provider unavailable',
+        );
+      });
+
+      it('scores on the remaining categories instead of counting a zero', () => {
+        const result = decide(
+          buildDecisionInput({ ...chainDown, optionChainRequired: false }),
+        );
+        expect(result.availableWeight).toBe(
+          100 - CATEGORY_WEIGHTS[DecisionCategory.OPTION_QUALITY],
+        );
+        expect(
+          result.componentScores[DecisionCategory.OPTION_QUALITY].earned,
+        ).toBeNull();
+        expect(result.conflicts.map((item) => item.code)).not.toContain(
+          'OPTION_PROVIDER_UNAVAILABLE',
+        );
+      });
+
+      it('still blocks when a working chain has nothing within budget', () => {
+        const result = decide(
+          buildDecisionInput({
+            optionProviderFailed: false,
+            optionChainRequired: false,
+            optionSelection: buildSelection({
+              status: OptionSelectionStatus.NO_SELECTION,
+              confidence: 0,
+            }),
+          }),
+        );
+        expect(result.decision).toBe(TradeDecision.NO_TRADE);
+      });
+
+      it('changes nothing while the chain is available', () => {
+        const strict = decide(buildDecisionInput());
+        const relaxed = decide(
+          buildDecisionInput({ optionChainRequired: false }),
+        );
+        expect(relaxed).toEqual(strict);
+      });
     });
   });
 

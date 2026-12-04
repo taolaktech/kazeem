@@ -48,6 +48,22 @@ export interface DecisionAnalysisWindow {
 }
 
 export interface DecisionMarketContext {
+  /** New York trading date the current-session candles belong to. */
+  sessionDate: string;
+  /**
+   * How many current-session candles came from the live feed (the TradingView
+   * webhook) instead of the REST provider, and whether their volume could be
+   * rescaled to the provider's (null when no live candle is in use).
+   */
+  liveFeedCandleCount: number;
+  liveFeedVolumeCalibrated: boolean | null;
+  /**
+   * Close time of the newest completed candle the decision was built on, and
+   * how many minutes before the evaluation instant that was. A healthy
+   * real-time feed stays under one candle; a 15-minute-delayed feed shows ~15.
+   */
+  marketDataAsOf: Date | null;
+  marketDataAgeMinutes: number | null;
   regime: MarketRegime;
   regimeConfidence: number;
   trendDirection: TrendDirection;

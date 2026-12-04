@@ -8,8 +8,31 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { formatEasternDate, formatEasternTime } from '@/lib/formatters'
+import type { DataFreshness } from '@/lib/refresh'
+import { cn } from '@/lib/utils'
 
-export function TimestampCard({ timestamp }: { timestamp: string }) {
+interface TimestampCardProps {
+  timestamp: string
+  /** Close time of the newest candle the decision was built on. */
+  marketDataAsOf?: string | null
+  freshness: DataFreshness
+  /** True when today's candles are arriving through the live feed. */
+  liveFeed?: boolean
+}
+
+function ageLabel(freshness: DataFreshness): string {
+  if (freshness.wrongDay) return 'not today\u2019s session'
+  if (freshness.ageMinutes === null) return 'no candle yet'
+  if (freshness.ageMinutes < 1) return 'under a minute old'
+  return `${freshness.ageMinutes} min old`
+}
+
+export function TimestampCard({
+  timestamp,
+  marketDataAsOf,
+  freshness,
+  liveFeed = false,
+}: TimestampCardProps) {
   return (
     <Card>
       <CardContent className="pt-4">
@@ -29,6 +52,21 @@ export function TimestampCard({ timestamp }: { timestamp: string }) {
             <TooltipContent className="font-mono">{timestamp}</TooltipContent>
           </Tooltip>
         </TooltipProvider>
+        {freshness.known ? (
+          <div
+            className={cn(
+              'tabular mt-2 border-t border-border pt-2 text-xs',
+              freshness.behind ? 'font-semibold text-destructive' : 'text-muted-foreground',
+            )}
+          >
+            Market data as of{' '}
+            {marketDataAsOf
+              ? `${formatEasternDate(marketDataAsOf)} ${formatEasternTime(marketDataAsOf)}`
+              : '\u2014'}{' '}
+            · {ageLabel(freshness)}
+            {liveFeed ? ' · live feed' : ''}
+          </div>
+        ) : null}
       </CardContent>
     </Card>
   )

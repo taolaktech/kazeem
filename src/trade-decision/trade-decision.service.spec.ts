@@ -1,4 +1,5 @@
 import { ServiceUnavailableException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Test, type TestingModule } from '@nestjs/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MarketDataService } from '../market-data/market-data.service.js';
@@ -11,10 +12,12 @@ import { TradeDecision, TradeDirection } from './enums/trade-decision.enum.js';
 import {
   NOW,
   buildDecisionInput,
+  buildLateRunUpCandles,
   buildNews,
   buildSelection,
   buildVolatility,
 } from './testing/decision-factory.js';
+import type { TradeDecisionConfig } from './trade-decision.config.js';
 import { TradeDecisionService } from './trade-decision.service.js';
 
 describe('TradeDecisionService', () => {
@@ -27,10 +30,16 @@ describe('TradeDecisionService', () => {
   const newsIntelligenceService = { getNewsIntelligence: vi.fn() };
   const volatilityIntelligenceService = { analyzeForSession: vi.fn() };
 
+  const tradeDecisionConfig: TradeDecisionConfig = {
+    lateEntryRunUpAverageBars: 3,
+    optionChainRequired: true,
+  };
+
   let service: TradeDecisionService;
 
   beforeEach(async () => {
     vi.resetAllMocks();
+    tradeDecisionConfig.lateEntryRunUpAverageBars = 3;
     marketDataService.getSessionSnapshot.mockResolvedValue(base.snapshot);
     regimeService.classifySession.mockReturnValue(base.regime);
     signalService.generateSignal.mockReturnValue(base.signal);
@@ -56,6 +65,10 @@ describe('TradeDecisionService', () => {
         {
           provide: VolatilityIntelligenceService,
           useValue: volatilityIntelligenceService,
+        },
+        {
+          provide: ConfigService,
+          useValue: { getOrThrow: () => tradeDecisionConfig },
         },
       ],
     }).compile();
@@ -152,5 +165,25 @@ describe('TradeDecisionService', () => {
     });
 
     expect(result.optionSelectionStatus).toBe(base.optionSelection.status);
+  });
+
+  it('applies the configured late-entry threshold, and 0 turns the guard off', async () => {
+    const candles = buildLateRunUpCandles();
+    marketDataService.getSessionSnapshot.mockResolvedValue({
+      ...base.snapshot,
+      indicatorCandles: candles,
+      currentSessionCandles: candles,
+    });
+
+    const guarded = await service.evaluate('SPY', { maxBudget: 500, now: NOW });
+    expect(guarded.decision).toBe(TradeDecision.WAIT);
+    expect(guarded.hardBlockers.join(' ')).toMatch(/^Late entry:/);
+
+    tradeDecisionConfig.lateEntryRunUpAverageBars = 0;
+    const unguarded = await service.evaluate('SPY', {
+      maxBudget: 500,
+      now: NOW,
+    });
+    expect(unguarded.decision).toBe(TradeDecision.TRADE);
   });
 });

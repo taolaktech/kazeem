@@ -24,6 +24,8 @@ interface SelectedContractCardProps {
   underlyingSymbol: string
   optionSelectionStatus: string
   executionReady: boolean
+  /** The data plan has no option chain, so no contract could be checked. */
+  chainUnavailable?: boolean
 }
 
 export function SelectedContractCard({
@@ -31,6 +33,7 @@ export function SelectedContractCard({
   underlyingSymbol,
   optionSelectionStatus,
   executionReady,
+  chainUnavailable = false,
 }: SelectedContractCardProps) {
   if (!contract) {
     return (
@@ -39,9 +42,13 @@ export function SelectedContractCard({
           <CardTitle>Selected Contract</CardTitle>
           <div className="mt-4 flex flex-col items-center justify-center gap-2 py-8 text-center">
             <FileWarning className="h-6 w-6 text-muted-foreground" />
-            <div className="text-sm font-medium">No contract selected</div>
-            <div className="text-xs text-muted-foreground">
-              Option selection status: {formatEnum(optionSelectionStatus)}
+            <div className="text-sm font-medium">
+              {chainUnavailable ? 'Contract not checked' : 'No contract selected'}
+            </div>
+            <div className="max-w-md text-xs text-muted-foreground">
+              {chainUnavailable
+                ? 'This data plan has no option chain, so price, spread and liquidity were not checked. Choose and check the contract in your broker.'
+                : `Option selection status: ${formatEnum(optionSelectionStatus)}`}
             </div>
           </div>
         </CardContent>

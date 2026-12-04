@@ -1,6 +1,7 @@
 import { ConfigService } from '@nestjs/config';
 import { Test, type TestingModule } from '@nestjs/testing';
 import { HttpException, NotFoundException } from '@nestjs/common';
+import { LiveCandleStore } from './live/live-candle.store.js';
 import {
   MARKET_SESSION_CONFIG_KEY,
   MASSIVE_CONFIG_KEY,
@@ -70,6 +71,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 describe('MarketDataService', () => {
   let service: MarketDataService;
+  let liveCandles: LiveCandleStore;
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(async () => {
@@ -80,10 +82,13 @@ describe('MarketDataService', () => {
       providers: [
         MassiveHttpClient,
         MassiveService,
+        LiveCandleStore,
         MarketDataService,
         {
           provide: ConfigService,
           useValue: {
+            // Live feed config absent: in-memory store, default cache window.
+            get: () => undefined,
             getOrThrow: (key: string) => {
               if (key === MASSIVE_CONFIG_KEY) {
                 return config;
@@ -99,6 +104,7 @@ describe('MarketDataService', () => {
     }).compile();
 
     service = moduleRef.get(MarketDataService);
+    liveCandles = moduleRef.get(LiveCandleStore);
   });
 
   afterEach(() => {
@@ -294,5 +300,178 @@ describe('MarketDataService', () => {
     expect(String(fetchMock.mock.calls[0][0])).toContain(
       '/v2/aggs/ticker/SPY/range/3/minute/',
     );
+  });
+
+  describe('with the live feed', () => {
+    const previous = candleSeries(easternInstant(2026, 8, 27, 9, 30), 130, {
+      timeframeMinutes: 3,
+      startPrice: 100,
+      step: 0.02,
+      volume: 1_000_000,
+    });
+    const today = candleSeries(easternInstant(2026, 8, 28, 9, 30), 10, {
+      timeframeMinutes: 3,
+      startPrice: 110,
+      volume: 100_000,
+    });
+    /** 10:00 ET: the tenth candle of the day closed at this instant. */
+    const now = easternInstant(2026, 8, 28, 10, 0);
+    const endOfDayHistory = () =>
+      jsonResponse({ status: 'OK', results: previous.map(toAggregate) });
+
+    it('builds today from live candles when the provider stops at yesterday', async () => {
+      fetchMock.mockResolvedValue(endOfDayHistory());
+      liveCandles.add('SPY', 3, today, now);
+
+      const snapshot = await service.getSessionSnapshot('SPY', { now });
+
+      expect(snapshot.context.sessionDate).toBe('2026-08-28');
+      expect(snapshot.context.currentSessionCandleCount).toBe(10);
+      expect(snapshot.context.liveFeedCandleCount).toBe(10);
+      expect(snapshot.context.liveFeedVolumeCalibrated).toBe(false);
+      expect(snapshot.context.tradeEvaluationAllowed).toBe(true);
+      expect(snapshot.currentSessionCandles.at(-1)?.close).toBe(
+        today.at(-1)?.close,
+      );
+      expect(snapshot.warnings.join(' ')).not.toMatch(/No candles/);
+    });
+
+    it('rescales live volume once the feeds overlap for a session', async () => {
+      fetchMock.mockResolvedValue(endOfDayHistory());
+      liveCandles.add(
+        'SPY',
+        3,
+        [
+          ...previous.map((candle) => ({ ...candle, volume: 50_000 })),
+          ...today,
+        ],
+        now,
+      );
+
+      const snapshot = await service.getSessionSnapshot('SPY', { now });
+
+      expect(snapshot.context.liveFeedVolumeCalibrated).toBe(true);
+      // 1,000,000 consolidated against 50,000 on the live feed: a factor of 20.
+      expect(snapshot.currentSessionCandles.at(-1)?.volume).toBe(2_000_000);
+    });
+
+    it('warns when the live feed started after the open', async () => {
+      fetchMock.mockResolvedValue(endOfDayHistory());
+      liveCandles.add('SPY', 3, today.slice(6), now);
+
+      const snapshot = await service.getSessionSnapshot('SPY', { now });
+
+      expect(snapshot.context.liveFeedCandleCount).toBe(4);
+      expect(snapshot.warnings.join(' ')).toMatch(
+        /live feed is missing 6 of today's candles/,
+      );
+    });
+
+    it('does not warn about a complete live-fed session', async () => {
+      fetchMock.mockResolvedValue(endOfDayHistory());
+      liveCandles.add('SPY', 3, today, now);
+
+      const snapshot = await service.getSessionSnapshot('SPY', { now });
+
+      expect(snapshot.warnings.join(' ')).not.toMatch(/live feed is missing/);
+    });
+
+    it('does not count a candle that has not closed on our clock yet', async () => {
+      fetchMock.mockResolvedValue(endOfDayHistory());
+      liveCandles.add('SPY', 3, today, now);
+
+      const snapshot = await service.getSessionSnapshot('SPY', {
+        now: new Date(now.getTime() - 1_000),
+      });
+
+      expect(snapshot.context.currentSessionCandleCount).toBe(9);
+    });
+
+    it('reports no live candles for a symbol the feed does not cover', async () => {
+      fetchMock.mockResolvedValue(endOfDayHistory());
+      liveCandles.add('QQQ', 3, today, now);
+
+      const snapshot = await service.getSessionSnapshot('SPY', { now });
+
+      expect(snapshot.context.sessionDate).toBe('2026-08-27');
+      expect(snapshot.context.liveFeedCandleCount).toBe(0);
+      expect(snapshot.context.liveFeedVolumeCalibrated).toBeNull();
+    });
+
+    it('reuses provider history while the live feed is delivering', async () => {
+      fetchMock.mockResolvedValue(endOfDayHistory());
+      liveCandles.add('SPY', 3, today, now);
+
+      await service.getSessionSnapshot('SPY', { now });
+      await service.getSessionSnapshot('SPY', {
+        now: new Date(now.getTime() + 60_000),
+      });
+      await service.getSessionSnapshot('SPY', {
+        now: new Date(now.getTime() + 8 * 60_000),
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Past the 10-minute cache window the provider is asked again.
+      liveCandles.add(
+        'SPY',
+        3,
+        candleSeries(easternInstant(2026, 8, 28, 10, 0), 4, {
+          timeframeMinutes: 3,
+          startPrice: 111,
+        }),
+        new Date(now.getTime() + 12 * 60_000),
+      );
+      await service.getSessionSnapshot('SPY', {
+        now: new Date(now.getTime() + 12 * 60_000),
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('asks the provider every time without a fresh live feed', async () => {
+      fetchMock.mockResolvedValue(endOfDayHistory());
+
+      await service.getSessionSnapshot('SPY', { now });
+      await service.getSessionSnapshot('SPY', {
+        now: new Date(now.getTime() + 60_000),
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('survives a provider rate limit on history it already has', async () => {
+      fetchMock.mockResolvedValueOnce(endOfDayHistory());
+      liveCandles.add('SPY', 3, today, now);
+      await service.getSessionSnapshot('SPY', { now });
+
+      const later = new Date(now.getTime() + 12 * 60_000);
+      liveCandles.add(
+        'SPY',
+        3,
+        candleSeries(easternInstant(2026, 8, 28, 10, 0), 4, {
+          timeframeMinutes: 3,
+          startPrice: 111,
+        }),
+        later,
+      );
+      fetchMock.mockResolvedValue(jsonResponse({}, 429));
+
+      const snapshot = await service.getSessionSnapshot('SPY', { now: later });
+
+      expect(snapshot.context.currentSessionCandleCount).toBe(14);
+    });
+
+    it('still fails when the provider is down and the live feed is stale', async () => {
+      fetchMock.mockResolvedValueOnce(endOfDayHistory());
+      liveCandles.add('SPY', 3, today, now);
+      await service.getSessionSnapshot('SPY', { now });
+
+      fetchMock.mockResolvedValue(jsonResponse({}, 429));
+
+      await expect(
+        service.getSessionSnapshot('SPY', {
+          now: new Date(now.getTime() + 30 * 60_000),
+        }),
+      ).rejects.toMatchObject({ status: 429 });
+    });
   });
 });
